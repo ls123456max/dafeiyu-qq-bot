@@ -1,5 +1,23 @@
 # 更新记录
 
+## v1.3.10（2026-11-25）
+
+### 新增：每日 token 熔断（防重试风暴把额度打光）
+
+- `patches/fish-soul/apply_patches.py` 新增第三个改动点：给 `lib/llm.js` 加 `guard()`，每次调模型前先查当天的 `usage.<date>`。
+- 三个阈值，任一触发就当天不再调该功能（调用方都有兜底，不会报错，只是安静下来）：
+  - `perFeatureCalls`，默认 150 次/天
+  - `perFeatureTokens`，默认 20 万 token/天（输入 + 输出）
+  - `totalTokens`，默认 50 万 token/天
+- 配置写在 `fish-soul-config.json` 的 `tokenGuard` 段，`enabled: false` 可整体关掉。
+- 背景：2026-11-09 `extract` 一天 1888 次调用、烧掉 710 万输入 token、零产出；11-20 `slang` 71 次调用 68 次失败。之前只能靠人发现后关功能，现在超阈值当天自动停。
+- 触发时日志记 `[fish-soul] 熔断：...`，`/diagnose` 的 lastError 也能看到。
+
+### 新增：CI 自查
+
+- `.github/workflows/secret-scan.yml`：每次 push / PR 跑 `scripts/check_secrets.py --root .`，扫真实 QQ 号、API key、本机绝对路径。
+- 本地用同一条命令验证过：0 处告警。
+
 ## v1.3.9（2026-11-25）
 
 ### 新增：开机就自动登录，不用等人扫码

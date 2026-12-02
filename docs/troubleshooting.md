@@ -169,3 +169,34 @@ Get-Process QQ | Select Id, StartTime 会看到同一个 QQ 根进程的子进�
 | `QQ Is Logined` | 已经登着了，重复调用 | 正常，忽略 |
 
 密码登录只在**小号**上用；它不改变「第三方客户端违反协议」这件事，只是把扫码换成自动重登。
+
+## 17. 密码明明对，却一直登不上（needCaptcha）
+
+频繁掉线、反复重启 QQ 之后，QQ 会要求「短信验证」才允许密码登录，接口返回 `code: 0` 但 `data.needCaptcha = true` —— 看起来像成功，其实没登进去。
+
+- 验证链接在 `<NapCatDir>\last_captcha.txt`（一次性，几分钟就失效）；
+- 更快的做法：直接扫码（`http://127.0.0.1:6210`）；
+- 稳定登录 1–2 天别再频繁重启，风控会自己松；
+- 连续多天都要验证，考虑给这个小号绑常用手机号/常用设备。
+## 18. 为什么老有黑框跳到桌面上
+
+三个来源，都跟「窗口样式」有关：
+
+| 来源 | 表现 | 修法 |
+|---|---|---|
+| cmd /c start "" /min start_napcat.bat | 任务栏里一个最小化的控制台，关了 NapCat 可能跟着没了 | 改用 wscript.exe start_napcat_hidden.vbs（v1.3.7 起守护已切） |
+| 计划任务直接跑 powershell.exe -File rotate_session.ps1 | 每天 05:00 闪一下 | 任务动作改成 wscript.exe rotate_hidden.vbs |
+| 启动文件夹快捷方式 + 计划任务同时在跑守护 | 两个守护可能同时拉起 NapCat → 双开 → 掉登录 | 只保留计划任务 DafeiyuGuard |
+
+排查：Get-Process cmd,powershell,wscript,WindowsTerminal | ? MainWindowTitle -ne ''，看标题里带不带 start_napcat。
+已经弹出来的旧窗口可以就地隐藏（ShowWindow(hwnd, 0)），不用杀进程——杀了父进程可能连带 NapCat。
+
+## 19. 配了 quick_login.env，开机还是要扫码
+
+按顺序排查：
+
+1. **QQ 是不是已经在跑**：`start_napcat.bat` 开头有单实例检查，检测到 `QQ.exe` 会直接 `exit /b 0`，env 根本不会被执行。开机场景常见于「QQ 自己开机自启」——先把 QQ 的自启动关掉，确认它是被 bat 拉起来的。
+2. **env 有没有被读到**：`<NapCatDir>\secrets\quick_login.env` 必须和 bat 算出来的 `%NAPCAT_DIR%` 在同一层目录。路径带空格时确认 `call` 的引号没丢。
+3. **账号/密文对不对**：`NAPCAT_QUICK_ACCOUNT` 是纯数字小号，`NAPCAT_QUICK_PASSWORD_MD5` 是 32 位小写。改过密码却没重跑 `set-qq-password.ps1 -Uin <uin> -QuickLogin` 时，MD5 是旧的，必然失败。
+4. **票据还在不在**：`GetQuickLoginListNew` 里没有这个小号时，快速登录必然失败，会退到密码登录。
+5. **风控**：看 `<NapCatDir>\last_captcha.txt`。有链接说明 QQ 要求短信验证，这种情况只能扫码，或者等风控自己松。

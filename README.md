@@ -223,6 +223,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\napcat\set-qq-passwo
 
 > 她和群里的机器人对刷停不下来？`fish-soul-config.json` 里 `qq.burstLimit` 默认 15（一次接话最多连着说 15 条），`qq.burstCooldownMinutes` 默认 10（说完冷却 10 分钟才能再开口）；改成 `3` 更安静，`0` 表示不限。
 
+> 某个功能突然不吭声了？可能撞上了每日熔断（v1.3.10）。`llm.js` 每次调模型前先查当天 `usage.<date>`：单个功能超 **150 次调用** 或 **20 万 token**，或全天合计超 **50 万 token**，该功能当天就直接不调了（各调用方都有兜底，不报错）。日志里会出现 `[fish-soul] 熔断：…`，`/diagnose` 的 `lastError` 也能看到。阈值在 `fish-soul-config.json` 的 `tokenGuard` 段改，`enabled: false` 可整体关掉。
 
 | 想做的事 | 怎么做 |
 |---|---|

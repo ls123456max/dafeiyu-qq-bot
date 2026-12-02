@@ -93,8 +93,37 @@ OLD_DAILY_BLOCK = """
 \t\t}
 """
 
-TOOL_BLOCK = """
-	// ── 工具：sticker_find（自己找表情包，优先翻图库，再上网搜；只在聊天会话里能用）──
+# ── 每日熔断（v1.3.10）：单功能调用数 / 全天 token 超限就当天停，防重试风暴 ──
+GUARD_CALL_ANCHOR = "const f = FEATURE_IDS.has(feature) ? feature : 'other';"
+GUARD_CALL_INSERT = """
+		// 每日熔断：单功能调用数 / 单功能 token / 全天 token 任一超限就当天不再调模型。
+		if (!this.guard(f)) return null;"""
+GUARD_METHOD_ANCHOR = "\trecord(feature, model, { inputTokens, outputTokens, estimated, failed }) {"
+GUARD_METHOD = """\t/** 每日熔断：单功能调用数 / 单功能 token / 全天 token 任一超限就当天不再调模型。 */
+\tguard(feature) {
+\t\tconst cfg = (this.getConfig?.() ?? {}).tokenGuard ?? {};
+\t\tif (cfg.enabled === false) return true;
+\t\tconst day = getKv(this.db, `usage.${dayKey(Date.now())}`, {}) ?? {};
+\t\tconst f = day[feature] ?? { calls: 0, in: 0, out: 0 };
+\t\tlet total = 0;
+\t\tfor (const x of Object.values(day)) total += (Number(x.in) || 0) + (Number(x.out) || 0);
+\t\tconst self = (Number(f.in) || 0) + (Number(f.out) || 0);
+\t\tconst maxCalls = Number(cfg.perFeatureCalls ?? 150) || 0;
+\t\tconst maxFeature = Number(cfg.perFeatureTokens ?? 200000) || 0;
+\t\tconst maxTotal = Number(cfg.totalTokens ?? 500000) || 0;
+\t\tconst why = [];
+\t\tif (maxCalls > 0 && (Number(f.calls) || 0) >= maxCalls) why.push(`${feature} 今日 ${f.calls} 次调用（上限 ${maxCalls}）`);
+\t\tif (maxFeature > 0 && self >= maxFeature) why.push(`${feature} 今日 ${self} token（上限 ${maxFeature}）`);
+\t\tif (maxTotal > 0 && total >= maxTotal) why.push(`今日合计 ${total} token（上限 ${maxTotal}）`);
+\t\tif (why.length === 0) return true;
+\t\tthis.lastError = `熔断：${why.join('；')}`;
+\t\tthis.log('warn', `[fish-soul] ${this.lastError}`);
+\t\treturn false;
+\t}
+
+"""
+
+TOOL_BLOCK = """	// ── 工具：sticker_find（自己找表情包，优先翻图库，再上网搜；只在聊天会话里能用）──
 	ctx.effect(() => ctx.tools.register(defineTool({
 		name: 'sticker_find',
 		description: '找表情包 / 图片（比如「大肥鱼 表情包」「小猫 表情包」）。先翻自己的图库，没有再上网找，找到存起来就能发。找完回一句存了几张、都叫什么。',
@@ -198,6 +227,27 @@ def patch_index(lib: str) -> bool:
     return True
 
 
+def patch_llm(lib: str) -> bool:
+    """llm.js：每次调模型前过一道每日熔断（v1.3.10）。"""
+    path = os.path.join(lib, "llm.js")
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    if "this.guard(" in text:
+        print("[patch] llm.js already patched")
+        return False
+    if GUARD_CALL_ANCHOR not in text:
+        raise SystemExit("llm.js 结构不符（找不到 `const f = FEATURE_IDS...` 那一行）")
+    if GUARD_METHOD_ANCHOR not in text:
+        raise SystemExit("llm.js 结构不符（找不到 record 方法定义）")
+    text = text.replace(GUARD_CALL_ANCHOR, GUARD_CALL_ANCHOR + GUARD_CALL_INSERT, 1)
+    text = text.replace(GUARD_METHOD_ANCHOR, GUARD_METHOD + GUARD_METHOD_ANCHOR, 1)
+    backup(path)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    print("[patch] llm.js patched")
+    return True
+
+
 def patch_gateway(lib: str) -> bool:
     path = os.path.join(lib, "gateway.js")
     with open(path, "r", encoding="utf-8") as fh:
@@ -253,7 +303,7 @@ def copy_module(lib: str) -> None:
 
 
 def revert(lib: str) -> None:
-    for name in ("index.js", "gateway.js"):
+    for name in ("index.js", "gateway.js", "llm.js"):
         path = os.path.join(lib, name)
         bak = path + ".bak-sticker"
         if os.path.exists(bak):
@@ -282,7 +332,7 @@ def main() -> int:
         return 0
 
     copy_module(lib)
-    changed = patch_index(lib) | patch_gateway(lib)
+    changed = patch_index(lib) | patch_gateway(lib) | patch_llm(lib)
     print("[patch] done", "(需重启 DSH)" if changed else "(无改动)")
     return 0
 

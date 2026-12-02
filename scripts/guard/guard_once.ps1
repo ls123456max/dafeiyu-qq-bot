@@ -26,10 +26,37 @@ $lastRepairFile = Join-Path $WorkDir 'dafeiyu_last_repair.txt'
 $lastNotifyFile = Join-Path $WorkDir 'dafeiyu_last_notify.txt'
 $portalUrl    = "http://127.0.0.1:$PortalPort"
 $bootBat      = Join-Path $NapCatDir 'start_napcat.bat'
+$hiddenVbs    = Join-Path $NapCatDir 'start_napcat_hidden.vbs'
+
+$captchaFile = Join-Path $NapCatDir 'last_captcha.txt'
 
 function Log($message) {
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [guard] $message"
     Add-Content -Path $LogFile -Value $line -Encoding UTF8
+}
+
+# 用 cmd /c start /min 拉起 NapCat 后会留一个最小化控制台，起来之后把它藏掉（不杀进程）
+function Hide-NapcatWindow {
+    try {
+        if (-not ('GuardWin' -as [type])) {
+            $code = @"
+using System;
+using System.Runtime.InteropServices;
+public class GuardWin {
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+}
+"@
+            Add-Type -TypeDefinition $code -ErrorAction Stop
+        }
+        $targets = @(Get-Process cmd, WindowsTerminal, conhost, OpenConsole -ErrorAction SilentlyContinue |
+            Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match 'NapCat|start_napcat' })
+        foreach ($t in $targets) {
+            [void][GuardWin]::ShowWindow($t.MainWindowHandle, 0)
+            Log ("hid console window: " + $t.ProcessName + " pid " + $t.Id)
+        }
+    } catch {
+        Log ("hide window failed: " + $_.Exception.Message)
+    }
 }
 
 function Test-PortListening([int]$Port) {
@@ -143,7 +170,22 @@ function Repair-Due {
     $raw = (Get-Content $lastRepairFile -Raw -ErrorAction SilentlyContinue).Trim()
     $when = [datetime]::MinValue
     if (-not [datetime]::TryParse($raw, [ref]$when)) { return $true }
-    return (((Get-Date) - $when).TotalMinutes -ge 45)
+    return (((Get-Date) - $when).TotalMinutes -ge 1440)
+}
+
+function Stop-QqSoft {
+    # 先礼后兵：给 QQ 一点时间把 login.db 刷盘，尽量别把「记住密码」凭据弄丢
+    $procs = @(Get-Process -Name QQ -ErrorAction SilentlyContinue)
+    foreach ($p in $procs) { try { [void]$p.CloseMainWindow() } catch { } }
+    for ($i = 0; $i -lt 8; $i++) {
+        Start-Sleep -Seconds 1
+        if (-not (Get-Process -Name QQ -ErrorAction SilentlyContinue)) { break }
+    }
+    if (Get-Process -Name QQ -ErrorAction SilentlyContinue) {
+        Stop-Process -Name QQ -Force -ErrorAction SilentlyContinue
+    }
+    Stop-Process -Name QQEX, NapCatWinBootMain -Force -ErrorAction SilentlyContinue
+    return -not (Get-Process -Name QQ -ErrorAction SilentlyContinue)
 }
 
 function Repair-Qq {
@@ -151,7 +193,7 @@ function Repair-Qq {
     # 整棵 QQ 重起一次，有时能把快速登录票据带回来，省掉一次扫码。45 分钟最多一次。
     Log 'repair: restart QQ tree to restore quick login'
     Set-LastAction $lastRepairFile
-    Stop-Process -Name QQ, QQEX, NapCatWinBootMain -Force -ErrorAction SilentlyContinue
+    [void](Stop-QqSoft)
     Start-Sleep -Seconds 4
     if (-not (Test-Path $bootBat)) { Log "start script missing: $bootBat"; return $false }
     Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
@@ -203,6 +245,13 @@ function Invoke-PasswordLogin {
             Log ("password login rejected: " + $res.message)
             return $false
         }
+        if ($response.data -and $response.data.needCaptcha) {
+            $url = [string]$response.data.proofWaterUrl
+            ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $url) | Set-Content -Path $captchaFile -Encoding UTF8
+            Log ("password login needs SMS captcha -> " + $url)
+            $script:qrRequired = $true
+            return $false
+        }
         Log 'password login accepted'
         for ($i = 0; $i -lt 10; $i++) {
             Start-Sleep -Seconds 8
@@ -235,6 +284,7 @@ function Invoke-QuickLogin {
         $hasTarget = @($list.data) | Where-Object { $_.uin -eq $TargetUin }
         if (-not $hasTarget) {
             Log "quick login record for $TargetUin is gone -> needs QR scan ($portalUrl)"
+        $script:qrRequired = $true
             return $false
         }
 
@@ -314,8 +364,18 @@ try {
         }
     }
 
-    # 3. QQ 通道（6200）没起来 → 快速登录一次；不行就开扫码页
-    if (-not (Test-PortListening 6200)) {
+    if (-not (Test-PortListening 6099)) {
+    Log '6099 not up yet -> skip login this round (do not burn the throttle)'
+    exit 0
+}
+
+# 3. QQ 通道（6200）没起来 → 快速登录一次；不行就开扫码页
+        if (-not (Listening 6099)) {
+        Log '6099 not up yet -> skip login this round (do not burn the throttle)'
+        exit 0
+    }
+
+if (-not (Test-PortListening 6200)) {
         if (Test-Throttled $lastTryFile 30) {
             Log '6200 down -> quick login skipped (throttled 30 min)'
             Start-QrPortal
@@ -329,7 +389,7 @@ try {
             Log 'quick login failed -> try password login'
             $ok = Invoke-PasswordLogin
         }
-        if (-not $ok -and (Repair-Due)) {
+        if (-not $ok -and (Repair-Due) -and -not $script:qrRequired) {
             if (Repair-Qq) {
                 Log 'repair: NapCat back up, retry quick login'
                 $ok = Invoke-QuickLogin
@@ -342,13 +402,15 @@ try {
             Notify-Scan
         }
         if (Test-PortListening 6200) {
-            Log 'ok 6099+6200 up (after quick login)'
+            Hide-NapcatWindow
+        Log 'ok 6099+6200 up (after quick login)'
             exit 0
         }
         Log 'WARN 6200 still down (needs QR scan)'
         exit 0
     }
 
+    Hide-NapcatWindow
     Log 'ok 6099+6200 up'
 }
 catch {
